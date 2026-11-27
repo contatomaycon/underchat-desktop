@@ -1,0 +1,85 @@
+name: Publish APT repository
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag, such as v1.0.4
+        required: true
+        type: string
+
+concurrency:
+  group: github-pages-apt
+  cancel-in-progress: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - name: Check out the repository builder
+        uses: actions/checkout@v6
+        with:
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Download stable Ubuntu release packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo 'Expected a stable release tag such as v1.0.4.' >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease \
+            | jq -e '.isDraft == false and .isPrerelease == false' >/dev/null
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --dir packages \
+            --pattern 'Underchat-Ubuntu-amd64.deb' \
+            --pattern "underchat_${version}_amd64.deb"
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build and sign APT repository
+        env:
+          UNDERCHAT_APT_SIGNING_KEY: ${{ secrets.UNDERCHAT_APT_SIGNING_KEY }}
+          UNDERCHAT_APT_SIGNING_FINGERPRINT: ${{ vars.UNDERCHAT_APT_SIGNING_FINGERPRINT }}
+        run: |
+          bash scripts/build-apt-repository.sh "$PACKAGE_VERSION" \
+            packages/Underchat-Ubuntu-amd64.deb \
+            "packages/underchat_${PACKAGE_VERSION}_amd64.deb" _site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy APT repository to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
